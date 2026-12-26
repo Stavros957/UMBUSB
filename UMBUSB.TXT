@@ -1,0 +1,108 @@
+UMBUSB.EXE - Technical Overview
+===================================================
+Author: Stavros957 (2026)
+
+1. Purpose and Target Environment
+---------------------------------
+UMBUSB.EXE (authored by Stavros957, 2026) is a dual-mode 16-bit MS-DOS character device driver and command-line
+
+Target operating systems: MS-DOS 6.22, MS-DOS 7.10, and MS-DOS 8.00.
+Compatible memory managers: EMM386.EXE, JEMM386.EXE, and QEMM386.SYS.
+
+It solves two problems when running MS-DOS with Upper Memory Blocks (UMBs):
+  a) Modern BIOS USB CSM code often fails or performs poorly when extended
+     LBA disk transfers (INT 13h AH=42h/43h) point directly into Upper Memory
+     (segment >= A000h). UMBUSB bounces those transfers through a buffer in
+     conventional memory (segment < A000h).
+  b) When a UMB-only DOS allocation strategy (40h..42h) runs out of upper
+     memory and fails with error 08h, UMBUSB retries the allocation in
+     conventional memory and restores the caller's original strategy.
+
+
+2. Binary Layout (Dual-Mode MZ Executable + Device Driver)
+----------------------------------------------------------
+  - Section 1 (mz_hdr, file offset 0000h..001Fh):
+    32-byte MZ header (2 paragraphs) with zero relocations. Both mz_min_para
+    and mz_max_para are set to EXTRA_PARAS (64 paragraphs = 1,024 bytes) so
+    the DOS loader does not claim all remaining conventional RAM when the file
+    is run from the command line. The initial stack pointer (mz_sp) is placed
+    above the image at payload_len + 0400h.
+  - Section 2 (payload, file offset 0020h+, vstart=0):
+    Mapped at CS:0000h under both CONFIG.SYS DEVICE= and command-line execution.
+    Begins with the standard DOS character device header named "UMBUSB$ "
+    (attributes 8000h, strategy dev_strat_entry, interrupt dev_intr_entry).
+
+
+3. CONFIG.SYS Loading Phase (boot_init)
+---------------------------------------
+When loaded via DEVICE=C:\UMBUSB.EXE:
+  - Loaded after EMM Managers. 
+  - Checks the MS-DOS version via INT 21h AH=30h (requires major version >= 6).
+    On older versions it prints a message and unloads with 0 resident bytes.
+  - Initializes the default buffer descriptor (ctl_seg = CS, ctl_off =
+    static_buf, ctl_secs = 2, ctl_limit = FC00h, ctl_ext_seg = 0), using the
+    built-in 1,024-byte (2-sector) conventional-memory bounce buffer.
+  - Saves and hooks BIOS INT 13h (hook13) and DOS INT 21h (hook21).
+  - Keeps only the resident section up to resident_cutoff (< 2 KB total) and
+    discards initialization and CLI code.
+
+
+4. Resident INT 13h Handler (hook13)
+------------------------------------
+  - Ignores re-entrant calls (in_i13 != 0), non-hard-disk drives (DL < 80h),
+    and functions other than Extended Read (AH=42h) and Extended Write
+    (AH=43h).
+  - Fast path: if the caller Disk Address Packet (DAP) buffer segment is below
+    A000h (conventional memory), chains straight to the original INT 13h.
+  - Direct probe on first UMB call: while bounce_mode == 0, tries calling the
+    original BIOS INT 13h directly. If it succeeds, returns immediately with
+    zero copying. If it fails, sets bounce_mode = 1 permanently and falls back
+    to conventional-memory bouncing.
+  - Bounced transfer loop: copies up to ctl_secs sectors per BIOS call (2, 8,
+    or 16 depending on the active buffer) through ctl_seg:ctl_off using
+    local_pkt and rep movsw. Normalizes ES:DI whenever DI exceeds ctl_limit
+    (FC00h for 1 KB, F000h for 4 KB, E000h for 8 KB) so transfers never wrap
+    past a 64 KB segment boundary. Preserves the BIOS error byte in disk_status
+    on failure and returns updated sector count in the caller DAP.
+
+
+5. Resident INT 21h Handler (hook21)
+------------------------------------
+  - Intercepts Allocate Memory Block (AH=48h) when not already inside hook21.
+  - Runs the original INT 21h first. Only if it fails with AX = 0008h
+    (insufficient memory) does it query the active allocation strategy via
+    AX = 5800h.
+  - If the strategy is UMB-only (40h first fit, 41h best fit, or 42h last fit),
+    temporarily switches to the matching low-memory fit (00h, 01h, or 02h) via
+    AX = 5801h, retries AH = 48h with the original paragraph count, restores
+    the original UMB-only strategy, and returns AX, BX, and CF untouched.
+
+
+6. Command-Line Options (command_main)
+--------------------------------------
+On startup from the command line (DS = ES = PSP), UMBUSB.EXE immediately
+shrinks its own PSP memory block via INT 21h AH=4Ah to
+(256 + payload_len + 1024 + 15) / 16 paragraphs so all remaining conventional
+memory stays available for buffer allocations.
+
+Supported switches (accepts "/" or "-", case-insensitive):
+  /B16   Frees any previous external buffer, allocates an 8 KB (512-paragraph,
+         16-sector) conventional-memory block (< A000h), marks its MCB owner
+         as 0008h (system-owned so it persists after exit), and sets the
+         driver limit to E000h.
+  /B8    Same as /B16, allocating a 4 KB (256-paragraph, 8-sector) block with
+         a segment offset limit of F000h.
+  /B2    Switches the resident driver back to its built-in 1 KB (2-sector,
+         FC00h limit) buffer and frees any external block via INT 21h AH=49h.
+  /S     Displays the active buffer size (1 KB, 4 KB, or 8 KB) and whether
+         INT 13h is in [direct probe] or [bounce active] mode.
+  /?     Displays the usage and options screen and exits with ERRORLEVEL 0
+         (also accepted as /H), even when the driver is not loaded.
+
+Exit codes (ERRORLEVEL):
+  0  Success (including /? and /H)
+  1  Unknown or missing switch
+  2  Resident UMBUSB$ driver not found in the DOS device chain
+  3  Conventional memory allocation failed (reverted to 1 KB built-in buffer)
+
+================================================================================
